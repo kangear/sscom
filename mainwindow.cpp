@@ -1,14 +1,19 @@
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
+#include "multistringpanel.h"
 
 #include <QDebug>
+#include <QAbstractItemView>
 #include <QImageReader>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QDateTime>
 #include <QtSerialPort/QSerialPortInfo>
 #include <QSettings>
+#include <QSignalBlocker>
+#include <QMouseEvent>
 #include <QTimer>
 
 MainWindow::MainWindow(QWidget *parent) :
@@ -65,6 +70,7 @@ MainWindow::Settings MainWindow::doSettings(bool isWrite, Settings inSettings)
         settings.setValue("isDtr", in.isDtr);
         settings.setValue("isRts", in.isRts);
         settings.setValue("isHexDisplay", in.isHexDisplay);
+        settings.setValue("isTimestampDisplay", in.isTimestampDisplay);
         settings.setValue("isHexSend", in.isHexSend);
         // 和Windows版本同步，不保存定时发送开关
         settings.setValue("isTimerSend", DEF_SETTINGS.isTimerSend);
@@ -87,6 +93,7 @@ MainWindow::Settings MainWindow::doSettings(bool isWrite, Settings inSettings)
         out.isDtr              = settings.value("isDtr", DEF_SETTINGS.isDtr).toBool();
         out.isRts              = settings.value("isRts", DEF_SETTINGS.isRts).toBool();
         out.isHexDisplay       = settings.value("isHexDisplay", DEF_SETTINGS.isHexDisplay).toBool();
+        out.isTimestampDisplay = settings.value("isTimestampDisplay", DEF_SETTINGS.isTimestampDisplay).toBool();
         out.isHexSend          = settings.value("isHexSend", DEF_SETTINGS.isHexSend).toBool();
         out.isTimerSend        = settings.value("isTimerSend", DEF_SETTINGS.isTimerSend).toBool();
         out.timerLength        = settings.value("timeTimerSend", DEF_SETTINGS.timerLength).toInt();
@@ -104,6 +111,20 @@ void MainWindow::init()
     autoSendTimer = new QTimer(this);
     //将定时器超时信号与槽(功能函数)联系起来
     connect( autoSendTimer,SIGNAL(timeout()), this, SLOT(writeData()) );
+
+    // 初始化串口热插拔扫描定时器
+    portScanTimer = new QTimer(this);
+    connect(portScanTimer, SIGNAL(timeout()), this, SLOT(scanSerialPorts()));
+
+    // 多字符串循环发送定时器（每条发送后按该行延时等待）
+    multiSendLoopTimer = new QTimer(this);
+    multiSendLoopTimer->setSingleShot(true);
+    connect(multiSendLoopTimer, SIGNAL(timeout()), this, SLOT(onMultiLoopTimeout()));
+
+    // 文件分块发送定时器，按串口缓冲区空闲情况继续发送
+    fileSendTimer = new QTimer(this);
+    fileSendTimer->setInterval(1);
+    connect(fileSendTimer, SIGNAL(timeout()), this, SLOT(sendNextFileChunk()));
 
     //读出上次保存Settings
     currentSettings = doSettings(false, Settings());
@@ -133,6 +154,13 @@ void MainWindow::init()
 
     // 状态
     isOn = false;
+    mLastRxTimestamp = 0;
+    mReceiveAtLineStart = true;
+    mMultiLoopPos = 0;
+    mSendFile = nullptr;
+    mFileSendTotal = 0;
+    mFileSendSent = 0;
+    mFileSending = false;
     mLedLabel->setPixmap(QPixmap(":/led/off"));
     mOpenFileLineEdit->setText(tr("文件名"));
     mFilePath = ui->openfile_lineEdit->text();
@@ -196,12 +224,24 @@ void MainWindow::init()
     connect(serial, SIGNAL(readyRead()), this, SLOT(readData()));
 //! [2]
     connect(mSendButton, SIGNAL(released()), this, SLOT(onSendButtonRelease()));
+
+    // 多字符串面板默认隐藏，点击“多字符串”按钮后再展开
+    ui->multiStringPanel->setVisible(false);
+    connect(ui->multiStringPanel, SIGNAL(sendRequested(int)),
+            this, SLOT(onMultiSendRequested(int)));
+    connect(ui->multiStringPanel, SIGNAL(loopSendChanged(bool)),
+            this, SLOT(onMultiLoopChanged(bool)));
+    connect(ui->ext_pushButton, SIGNAL(clicked()),
+            this, SLOT(toggleMultiStringPanel()));
 //! [3]
 
     // 1.先填充参数
     fillPortsParameters();
     fillPortsInfo();
     updateSettings();
+
+    // 每秒扫描一次串口，自动发现新插入或已拔出的设备
+    portScanTimer->start(1000);
 
     // 2.连接改变事件，一定要在填充参数之后进行连接，否则会出现无法填充已经保存参数
     connect(ui->serialPortInfoListBox, SIGNAL(currentIndexChanged(int)),
@@ -224,6 +264,8 @@ void MainWindow::init()
     connect(ui->timersend_checkBox, SIGNAL(stateChanged(int)),
             this, SLOT(currentIndexChanged()));
     connect(ui->hexdisplay_checkBox, SIGNAL(stateChanged(int)),
+            this, SLOT(currentIndexChanged()));
+    connect(ui->timestamp_checkBox, SIGNAL(stateChanged(int)),
             this, SLOT(currentIndexChanged()));
     connect(ui->hexsend_checkBox, SIGNAL(stateChanged(int)),
             this, SLOT(currentIndexChanged()));
@@ -316,6 +358,12 @@ void MainWindow::currentIndexChanged()
     // 更新显示方式
     if(old.isHexDisplay != now.isHexDisplay) {
         qDebug() << "is need hexDisplay:" << now.isHexDisplay;
+        mLastRxTimestamp = 0;
+    }
+
+    // 切换时间戳/分包显示模式时，下一条接收数据重新开始显示
+    if(old.isTimestampDisplay != now.isTimestampDisplay) {
+        mLastRxTimestamp = 0;
     }
 
     // 输入框文字发生改变，更新缓存 解决第一次启动时缓存为空问题
@@ -436,6 +484,7 @@ void MainWindow::fillPortsParameters()
     ui->dtr_checkBox->setChecked(currentSettings.isDtr);
     ui->rts_checkBox->setChecked(currentSettings.isRts);
     ui->hexdisplay_checkBox->setChecked(currentSettings.isHexDisplay);
+    ui->timestamp_checkBox->setChecked(currentSettings.isTimestampDisplay);
     ui->hexsend_checkBox->setChecked(currentSettings.isHexSend);
     ui->newLineCheckBox->setChecked(currentSettings.sendNewLineEnabled);
     ui->timersend_checkBox->setChecked(currentSettings.isTimerSend);
@@ -454,7 +503,9 @@ MainWindow::~MainWindow()
     // 防止没有关闭串口
     closeSerialPort();
     // 删除申请的对象
+    delete portScanTimer;
     delete autoSendTimer;
+    delete multiSendLoopTimer;
     delete serial;
     delete ui;
 
@@ -485,25 +536,232 @@ void MainWindow::on_openfile_pushButton_released()
 
 }
 
+void MainWindow::on_sendfile_pushButton_released()
+{
+    if (!serial->isOpen()) {
+        ui->statusBar->showMessage(tr("请先打开串口"), 3000);
+        return;
+    }
+    if (mFileSending)
+        return;
+
+    const QString path = mOpenFileLineEdit->text().trimmed();
+    if (path.isEmpty() || path == tr("文件名")) {
+        QMessageBox::warning(this, tr("发送文件"), tr("请先选择要发送的文件"));
+        return;
+    }
+
+    const QFileInfo info(path);
+    if (!info.exists() || !info.isFile()) {
+        QMessageBox::warning(this, tr("发送文件"),
+                             tr("文件不存在或不是普通文件：\n%1").arg(path));
+        return;
+    }
+
+    QFile *file = new QFile(path, this);
+    if (!file->open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(this, tr("发送文件"),
+                             tr("无法打开文件：\n%1\n%2").arg(path, file->errorString()));
+        delete file;
+        return;
+    }
+
+    if (file->size() <= 0) {
+        file->close();
+        delete file;
+        ui->statusBar->showMessage(tr("文件为空，没有可发送的数据"), 3000);
+        return;
+    }
+
+    mFilePath = path;
+    mSendFile = file;
+    mFileSendTotal = file->size();
+    mFileSendSent = 0;
+    mFileSending = true;
+
+    ui->openfile_pushButton->setDisabled(true);
+    mSendFileButton->setDisabled(true);
+    ui->statusBar->showMessage(tr("正在发送文件：%1").arg(info.fileName()));
+
+    fileSendTimer->start();
+    sendNextFileChunk();
+}
+
+void MainWindow::on_stop_pushButton_released()
+{
+    stopFileSend(false);
+}
+
+void MainWindow::sendNextFileChunk()
+{
+    if (!mFileSending || !mSendFile)
+        return;
+    if (!serial->isOpen()) {
+        stopFileSend(false);
+        return;
+    }
+
+    // 控制 QSerialPort 内部写缓冲大小，避免一次把大文件全部读入内存
+    const qint64 maxBuffer = 8192;
+    if (serial->bytesToWrite() >= maxBuffer)
+        return;
+
+    if (mFileSendSent >= mFileSendTotal) {
+        // 等待串口把缓冲中的数据全部写出后再提示完成
+        if (serial->bytesToWrite() == 0)
+            stopFileSend(true);
+        return;
+    }
+
+    const qint64 remain = mFileSendTotal - mFileSendSent;
+    const qint64 room = qMax<qint64>(0, maxBuffer - serial->bytesToWrite());
+    const qint64 toRead = qMin<qint64>(qMin<qint64>(remain, 4096), room);
+    if (toRead <= 0)
+        return;
+
+    QByteArray chunk = mSendFile->read(toRead);
+    if (chunk.isEmpty()) {
+        ui->statusBar->showMessage(
+                    tr("读取文件失败：%1").arg(mSendFile->errorString()), 5000);
+        stopFileSend(false);
+        return;
+    }
+
+    const qint32 written = sendSerialBytes(chunk, false);
+    if (written <= 0) {
+        if (!serial->isOpen())
+            stopFileSend(false);
+        return;
+    }
+
+    if (written < chunk.size()) {
+        // 串口只接受了一部分数据，回退文件读取位置，下次继续发送剩余部分
+        mSendFile->seek(mSendFile->pos() - (chunk.size() - written));
+    }
+    mFileSendSent += written;
+    ui->statusBar->showMessage(
+                tr("正在发送文件：%1/%2 字节（%3%）")
+                .arg(mFileSendSent)
+                .arg(mFileSendTotal)
+                .arg(mFileSendTotal > 0 ? (mFileSendSent * 100 / mFileSendTotal) : 100));
+}
+
+void MainWindow::stopFileSend(bool completed)
+{
+    const bool wasSending = mFileSending;
+    mFileSending = false;
+    if (fileSendTimer)
+        fileSendTimer->stop();
+    if (mSendFile) {
+        mSendFile->close();
+        delete mSendFile;
+        mSendFile = nullptr;
+    }
+
+    if (ui) {
+        ui->openfile_pushButton->setDisabled(false);
+        if (mSendFileButton)
+            mSendFileButton->setDisabled(!serial || !serial->isOpen());
+
+        if (wasSending) {
+            if (completed) {
+                ui->statusBar->showMessage(
+                            tr("文件发送完成，共 %1 字节").arg(mFileSendSent), 5000);
+            } else {
+                ui->statusBar->showMessage(
+                            tr("文件发送已停止，已发送 %1/%2 字节")
+                            .arg(mFileSendSent).arg(mFileSendTotal), 5000);
+            }
+        }
+    }
+
+    // 手动停止或异常中断时丢弃串口输出缓冲中尚未发送的文件数据
+    if (!completed && serial && serial->isOpen())
+        serial->clear(QSerialPort::Output);
+}
+
 void MainWindow::fillPortsInfo()
 {
-    ui->serialPortInfoListBox->clear();
+    const QList<QSerialPortInfo> ports = QSerialPortInfo::availablePorts();
     static const QString blankString = QObject::tr("N/A");
-    QString description;
-    QString manufacturer;
-    foreach (const QSerialPortInfo &info, QSerialPortInfo::availablePorts()) {
+
+    QString currentName = ui->serialPortInfoListBox->currentText();
+    if (currentName.isEmpty())
+        currentName = currentSettings.name;
+
+    // 检查当前已打开的串口是否还在设备列表中
+    QString openPortName = serial->portName();
+    bool openPortPresent = true;
+    if (serial->isOpen()) {
+        openPortPresent = false;
+        foreach (const QSerialPortInfo &info, ports) {
+            if (info.portName() == openPortName ||
+                    info.systemLocation() == openPortName) {
+                openPortPresent = true;
+                break;
+            }
+        }
+    }
+
+    QList<QStringList> rows;
+    foreach (const QSerialPortInfo &info, ports) {
         QStringList list;
-        description = info.description();
-        manufacturer = info.manufacturer();
+        const QString description = info.description();
+        const QString manufacturer = info.manufacturer();
         list << info.portName()
              << (!description.isEmpty() ? description : blankString)
              << (!manufacturer.isEmpty() ? manufacturer : blankString)
              << info.systemLocation()
              << (info.vendorIdentifier() ? QString::number(info.vendorIdentifier(), 16) : blankString)
              << (info.productIdentifier() ? QString::number(info.productIdentifier(), 16) : blankString);
-
-        ui->serialPortInfoListBox->addItem(list.first(), list);
+        rows.append(list);
     }
+
+    // 列表没有变化时不要重建，避免下拉框闪烁或打断用户选择
+    bool same = (ui->serialPortInfoListBox->count() == rows.size());
+    for (int i = 0; same && i < rows.size(); ++i) {
+        same = ui->serialPortInfoListBox->itemText(i) == rows.at(i).first() &&
+               ui->serialPortInfoListBox->itemData(i).toStringList() == rows.at(i);
+    }
+
+    // 用户正在展开下拉列表时不要重建控件，否则弹出列表会被关闭
+    const bool popupVisible = ui->serialPortInfoListBox->view() &&
+            ui->serialPortInfoListBox->view()->isVisible();
+    if (!same && !popupVisible) {
+        // 重建列表时屏蔽 currentIndexChanged，避免误触发串口关闭
+        QSignalBlocker blocker(ui->serialPortInfoListBox);
+        ui->serialPortInfoListBox->clear();
+        foreach (const QStringList &list, rows) {
+            ui->serialPortInfoListBox->addItem(list.first(), list);
+        }
+        int index = ui->serialPortInfoListBox->findText(currentName);
+        if (index < 0 && ui->serialPortInfoListBox->count() > 0)
+            index = 0;
+        if (index >= 0)
+            ui->serialPortInfoListBox->setCurrentIndex(index);
+    }
+
+    // 运行中设备被拔出：自动关闭串口并提示
+    if (serial->isOpen() && !openPortPresent) {
+        closeSerialPort();
+        ui->statusBar->showMessage(tr("串口 %1 已断开").arg(openPortName), 3000);
+    }
+}
+
+void MainWindow::scanSerialPorts()
+{
+    // 下拉列表展开期间暂停热插拔刷新，避免打断用户选择串口
+    if (ui->serialPortInfoListBox->view() &&
+            ui->serialPortInfoListBox->view()->isVisible())
+        return;
+
+    fillPortsInfo();
+
+    // 只有串口选择或打开状态变化时才刷新设置，避免每秒重复刷新界面
+    const QString selected = ui->serialPortInfoListBox->currentText();
+    const bool uiSaysOpen = (currentSettings.stringStatus == "已打开");
+    if (selected != currentSettings.name || uiSaysOpen != serial->isOpen())
+        updateSettings();
 }
 
 void MainWindow::updateSettings()
@@ -555,6 +813,7 @@ void MainWindow::updateSettings()
     currentSettings.isDtr = ui->dtr_checkBox->isChecked();
     currentSettings.isRts = ui->rts_checkBox->isChecked();
     currentSettings.isHexDisplay = ui->hexdisplay_checkBox->isChecked();
+    currentSettings.isTimestampDisplay = ui->timestamp_checkBox->isChecked();
     currentSettings.isHexSend = ui->hexsend_checkBox->isChecked();
     currentSettings.sendNewLineEnabled = ui->newLineCheckBox->isChecked();
     currentSettings.isTimerSend = ui->timersend_checkBox->isChecked();
@@ -628,6 +887,12 @@ bool MainWindow::openSerialPort()
 //! [5]
 void MainWindow::closeSerialPort()
 {
+    // 串口关闭时停止文件发送和多字符串循环发送，避免重新打开串口后意外继续发送
+    stopFileSend(false);
+    stopMultiLoop();
+    if (ui->multiStringPanel->isLoopChecked())
+        ui->multiStringPanel->setLoopChecked(false);
+
     mLedLabel->setPixmap(QPixmap(":/led/off"));
     // 2.更新文字
     mOpenSerialButton->setText("打开串口");
@@ -664,6 +929,77 @@ static QString bytesToHex(QByteArray array) {
     return hex.replace(QRegularExpression("(.{2})"), "\\1 ");
 }
 
+/** 按当前显示模式格式化一串数据 */
+static QString formatDisplayData(const QByteArray &data, bool isHexDisplay)
+{
+    if (isHexDisplay) {
+        return bytesToHex(data);
+    }
+    QString text = QString::fromLatin1(data.constData(), data.size());
+    // 禁用 ascii terminal color
+    QRegExp rx("\u001B\\[[;\\d]*m");
+    text.remove(rx);
+    return text;
+}
+
+/** 保证接收区当前在新行开头 */
+void MainWindow::ensureReceiveNewLine()
+{
+    if (!mReceiveAtLineStart) {
+        ui->receive_textBrowser->moveCursor(QTextCursor::End);
+        ui->receive_textBrowser->insertPlainText("\n");
+        mReceiveAtLineStart = true;
+    }
+}
+
+/** 在接收区追加数据；开启“加时间戳与分包显示”时带时间戳和方向标识 */
+void MainWindow::appendTimestampData(const QString &tag, const QByteArray &data)
+{
+    QString text = formatDisplayData(data, currentSettings.isHexDisplay);
+
+    // 关闭时间戳与分包显示时，直接连续追加，不换行也不加时间戳
+    if (!currentSettings.isTimestampDisplay) {
+        ui->receive_textBrowser->moveCursor(QTextCursor::End);
+        ui->receive_textBrowser->insertPlainText(text);
+        ui->receive_textBrowser->moveCursor(QTextCursor::End);
+        mReceiveAtLineStart = text.endsWith('\n') || text.endsWith('\r');
+        return;
+    }
+
+    ensureReceiveNewLine();
+
+    QString timestamp = QDateTime::currentDateTime().toString("HH:mm:ss.zzz");
+
+    ui->receive_textBrowser->moveCursor(QTextCursor::End);
+    ui->receive_textBrowser->insertPlainText(
+                QString("[%1]%2 ").arg(timestamp, tag));
+    ui->receive_textBrowser->insertPlainText(text);
+    ui->receive_textBrowser->moveCursor(QTextCursor::End);
+
+    mReceiveAtLineStart = text.endsWith('\n') || text.endsWith('\r');
+}
+
+/** 向串口写入数据，并在接收区留下发送记录 */
+qint32 MainWindow::sendSerialBytes(const QByteArray &data, bool showInReceive)
+{
+    if (!serial || !serial->isOpen() || data.isEmpty())
+        return 0;
+
+    if (showInReceive)
+        qDebug() << "writeData: " << bytesToHex(data);
+    qint32 len = serial->write(data);
+    if (len > 0) {
+        currentSettings.sendNum += len;
+        if (showInReceive)
+            appendTimestampData("发->", data.left(len));
+        // 发送后下一次接收另起一行并重新打时间戳
+        mLastRxTimestamp = 0;
+        updateUi(currentSettings);
+    }
+    if(DEBUG) qDebug() <<"currentSettings.sendNum:" << currentSettings.sendNum;
+    return len;
+}
+
 /** 发送数据 */
 void MainWindow::writeData()
 {
@@ -677,47 +1013,162 @@ void MainWindow::writeData()
         text += "\r\n";
 
     QByteArray data = text.toLatin1();
-    qDebug() << "writeData: " << bytesToHex(data);
-    qint32 len = serial->write(data);
-    // 更新显示长度
-    if(len >= 0) {
-        currentSettings.sendNum += len;
-        updateUi(currentSettings);
-    }
-    if(DEBUG) qDebug() <<"currentSettings.sendNum:" << currentSettings.sendNum;
+    if (data.isEmpty())
+        return;
+    sendSerialBytes(data);
 }
 
-qint64 lastTimestamp = 0;
+/** 发送多字符串中的某一条 */
+void MainWindow::sendMultiString(int index)
+{
+    if (!serial->isOpen()) {
+        ui->statusBar->showMessage(tr("请先打开串口"), 3000);
+        return;
+    }
+
+    const MultiStringPanel::Entry e = ui->multiStringPanel->entry(index);
+    QByteArray data;
+
+    if (e.isHex) {
+        QString hex = e.data;
+        hex.remove(QRegExp("\\s+"));
+        hex.remove(QRegExp("0[xX]"));
+        if (hex.isEmpty())
+            return;
+        if (!QRegExp("^[0-9A-Fa-f]+$").exactMatch(hex) || (hex.size() % 2) != 0) {
+            ui->statusBar->showMessage(
+                        tr("多字符串第 %1 条 HEX 格式错误").arg(index + 1), 3000);
+            return;
+        }
+        data = QByteArray::fromHex(hex.toLatin1());
+    } else {
+        // 多字符串默认包含中文示例，按本机编码发送，避免中文变成 '?'
+        data = e.data.toLocal8Bit();
+        if (data.isEmpty())
+            return;
+        if (currentSettings.sendNewLineEnabled)
+            data += "\r\n";
+    }
+
+    sendSerialBytes(data);
+}
+
+void MainWindow::stopMultiLoop()
+{
+    if (multiSendLoopTimer)
+        multiSendLoopTimer->stop();
+    mMultiLoopOrder.clear();
+    mMultiLoopPos = 0;
+    if (ui && ui->multiStringPanel)
+        ui->multiStringPanel->setActiveIndex(-1);
+}
+
+void MainWindow::onMultiSendRequested(int index)
+{
+    sendMultiString(index);
+}
+
+void MainWindow::onMultiLoopChanged(bool enabled)
+{
+    if (!enabled) {
+        stopMultiLoop();
+        return;
+    }
+
+    if (!serial->isOpen()) {
+        ui->statusBar->showMessage(tr("请先打开串口再循环发送"), 3000);
+        ui->multiStringPanel->setLoopChecked(false);
+        return;
+    }
+
+    if (ui->multiStringPanel->orderedEntryIndexes().isEmpty()) {
+        ui->statusBar->showMessage(
+                    tr("没有可循环发送的多字符串（顺序不能为0且内容不能为空）"), 3000);
+        ui->multiStringPanel->setLoopChecked(false);
+        return;
+    }
+
+    stopMultiLoop();
+    onMultiLoopTimeout();
+}
+
+void MainWindow::onMultiLoopTimeout()
+{
+    if (!serial->isOpen() || !ui->multiStringPanel->isLoopChecked()) {
+        stopMultiLoop();
+        return;
+    }
+
+    const QList<int> order = ui->multiStringPanel->orderedEntryIndexes();
+    if (order.isEmpty()) {
+        ui->statusBar->showMessage(
+                    tr("没有可循环发送的多字符串（顺序不能为0且内容不能为空）"), 3000);
+        ui->multiStringPanel->setLoopChecked(false);
+        return;
+    }
+
+    if (mMultiLoopOrder != order) {
+        mMultiLoopOrder = order;
+        mMultiLoopPos = 0;
+    }
+    if (mMultiLoopPos < 0 || mMultiLoopPos >= mMultiLoopOrder.size())
+        mMultiLoopPos = 0;
+
+    const int index = mMultiLoopOrder.at(mMultiLoopPos++);
+    sendMultiString(index);
+    ui->multiStringPanel->setActiveIndex(index);
+
+    const int delay = qMax(1, ui->multiStringPanel->entry(index).delayMs);
+    multiSendLoopTimer->start(delay);
+}
+
+void MainWindow::toggleMultiStringPanel()
+{
+    const bool show = !ui->multiStringPanel->isVisible();
+    ui->multiStringPanel->setVisible(show);
+    if (show) {
+        if (width() < 1082)
+            resize(1082, height());
+    } else {
+        if (width() > 620)
+            resize(620, height());
+    }
+}
+
 //! [6]
 //! [7]
 void MainWindow::readData()
 {
-    // 1.处理换行 距离上次接收间100ms换行
-    qint64 timestamp = QDateTime::currentDateTime().toMSecsSinceEpoch();
-    if ((timestamp - lastTimestamp) > 100 && currentSettings.receiveNum > 0) {
-        ui->receive_textBrowser->insertPlainText("\n");
-    }
-    lastTimestamp = timestamp;
-
-    // 2.读取数据
     QByteArray data = serial->readAll();
-    QString str = QString::fromLatin1(data.data());
-    QString hex = bytesToHex(data);
-    QString newStr = currentSettings.isHexDisplay ? hex : str;
-    ui->receive_textBrowser->moveCursor (QTextCursor::End);
+    if (data.isEmpty())
+        return;
 
-    // 禁用ascii terminal color
-    QRegExp rx("\u001B\\[[;\\d]*m");
-    newStr = newStr.replace(rx, "");
+    if (!currentSettings.isTimestampDisplay) {
+        // 关闭时间戳与分包显示：收到的数据不分行，直接连续追加
+        appendTimestampData("收<-", data);
+        mLastRxTimestamp = 0;
+    } else {
+        // 距离上次接收超过 100ms 视为新的一包/新的一行，否则继续显示在当前行
+        qint64 timestamp = QDateTime::currentDateTime().toMSecsSinceEpoch();
+        bool newBurst = (mLastRxTimestamp == 0 ||
+                         (timestamp - mLastRxTimestamp) > 100);
+        mLastRxTimestamp = timestamp;
 
-    // 显示
-    ui->receive_textBrowser->insertPlainText(newStr);
-    ui->receive_textBrowser->moveCursor (QTextCursor::End);
+        if (newBurst) {
+            appendTimestampData("收<-", data);
+        } else {
+            QString text = formatDisplayData(data, currentSettings.isHexDisplay);
+            ui->receive_textBrowser->moveCursor(QTextCursor::End);
+            ui->receive_textBrowser->insertPlainText(text);
+            ui->receive_textBrowser->moveCursor(QTextCursor::End);
+            mReceiveAtLineStart = text.endsWith('\n') || text.endsWith('\r');
+        }
+    }
 
-    // 3.更新显示长度
+    // 更新接收计数
     qint32 len = data.length();
     if(DEBUG) qDebug() <<"len:" << len;
-    if(len >= 0) {
+    if(len > 0) {
         currentSettings.receiveNum += len;
         currentIndexChanged();
     }
@@ -813,6 +1264,8 @@ void MainWindow::handleError(QSerialPort::SerialPortError error)
 void MainWindow::on_clear_pushButton_released()
 {
     ui->receive_textBrowser->clear();
+    mLastRxTimestamp = 0;
+    mReceiveAtLineStart = true;
     currentIndexChanged();
 }
 

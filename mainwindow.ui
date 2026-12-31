@@ -493,6 +493,28 @@
         </property>
        </widget>
       </item>
+      <item row="4" column="6" colspan="3">
+       <widget class="QCheckBox" name="timestamp_checkBox">
+        <property name="minimumSize">
+         <size>
+          <width>150</width>
+          <height>22</height>
+         </size>
+        </property>
+        <property name="maximumSize">
+         <size>
+          <width>16777215</width>
+          <height>22</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>加时间戳与分包显示</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+       </widget>
+      </item>
       <item row="4" column="4" colspan="2">
        <widget class="QPushButton" name="send_pushButton">
         <property name="maximumSize">
@@ -526,20 +548,10 @@
          </size>
         </property>
         <property name="text">
-         <string>发送新行</string>
+         <string>回车换行</string>
         </property>
         <property name="checked">
-         <bool>true</bool>
-        </property>
-       </widget>
-      </item>
-      <item row="0" column="7" rowspan="5">
-       <widget class="QTextBrowser" name="textBrowser">
-        <property name="minimumSize">
-         <size>
-          <width>212</width>
-          <height>148</height>
-         </size>
+         <bool>false</bool>
         </property>
        </widget>
       </item>
@@ -577,6 +589,19 @@
       </item>
      </layout>
     </widget>
+   </widget>
+   <widget class="MultiStringPanel" name="multiStringPanel">
+    <property name="visible">
+     <bool>false</bool>
+    </property>
+    <property name="geometry">
+     <rect>
+      <x>624</x>
+      <y>10</y>
+      <width>450</width>
+      <height>489</height>
+     </rect>
+    </property>
    </widget>
    <widget class="QWidget" name="layoutWidget">
     <property name="geometry">
@@ -719,9 +744,15 @@
      </item>
      <item>
       <widget class="QPushButton" name="ext_pushButton">
+       <property name="minimumSize">
+        <size>
+         <width>71</width>
+         <height>27</height>
+        </size>
+       </property>
        <property name="maximumSize">
         <size>
-         <width>41</width>
+         <width>71</width>
          <height>27</height>
         </size>
        </property>
@@ -731,7 +762,10 @@
         </font>
        </property>
        <property name="text">
-        <string>扩展</string>
+        <string>多字符串</string>
+       </property>
+       <property name="toolTip">
+        <string>显示或隐藏多字符串发送面板</string>
        </property>
       </widget>
      </item>
@@ -740,6 +774,14 @@
   </widget>
   <widget class="QStatusBar" name="statusBar"/>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>MultiStringPanel</class>
+   <extends>QWidget</extends>
+   <header>multistringpanel.h</header>
+   <container>1</container>
+  </customwidget>
+ </customwidgets>
  <layoutdefault spacing="6" margin="11"/>
  <resources/>
  <connections/>
