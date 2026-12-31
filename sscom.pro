@@ -19,10 +19,12 @@ TEMPLATE = app
 
 SOURCES += main.cpp\
         mainwindow.cpp \
-    commonhelper.cpp
+    commonhelper.cpp \
+    multistringpanel.cpp
 
 HEADERS  += mainwindow.h \
-    commonhelper.h
+    commonhelper.h \
+    multistringpanel.h
 
 FORMS    += mainwindow.ui
 
